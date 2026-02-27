@@ -1,0 +1,252 @@
+#!/bin/bash
+set -euo pipefail
+
+# Signal voice message transcriber
+# Uses sigtop to decrypt Signal attachments, then whisper-cpp to transcribe.
+#
+# Dependencies: sigtop, whisper-cpp, ffmpeg, swiftDialog
+
+# Ensure Homebrew binaries are in PATH (Platypus apps don't source user shell profiles)
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+DIALOG=/usr/local/bin/dialog
+WHISPER=/opt/homebrew/opt/whisper-cpp/bin/whisper-cli
+MODEL_DIR="$HOME/signal_transcriber"
+MODEL="$MODEL_DIR/ggml-large-v3-turbo.bin"
+MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+TMPDIR_BASE="/tmp/signal_voice_transcribe"
+SIGNAL_DIR="$HOME/Library/Application Support/Signal/attachments.noindex"
+CMD_FILE=$(mktemp /tmp/svt_cmd.XXXXXX)
+ICON="$HOME/signal_transcriber/icon.icns"
+# Fall back to script dir for icon (works when run from repo)
+[ ! -f "$ICON" ] && ICON="$(cd "$(dirname "$0")" && pwd)/icon.icns"
+[ ! -f "$ICON" ] && ICON="caution"
+
+WORK_DIR=""
+
+cleanup() {
+    rm -rf "$WORK_DIR" "$CMD_FILE" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+cmd() {
+    # Send one or more commands to swiftDialog via the command file.
+    # Multiple arguments are joined with newlines and written atomically.
+    local IFS=$'\n'
+    printf '%s\n' "$*" > "$CMD_FILE"
+    sleep 0.2
+}
+
+# Check dependencies
+MISSING=()
+for dep in sigtop ffmpeg python3; do
+    command -v "$dep" &>/dev/null || MISSING+=("$dep")
+done
+[ ! -x "$WHISPER" ] && MISSING+=("whisper-cpp")
+[ ! -x "$DIALOG" ] && MISSING+=("swiftDialog")
+
+if [ ${#MISSING[@]} -gt 0 ]; then
+    if [ -x "$DIALOG" ]; then
+        "$DIALOG" --title "Missing Dependencies" \
+            --message "Please install the following:\n\n\`\`\`\nbrew install ffmpeg whisper-cpp swiftdialog\nbrew install --HEAD tbvdm/tap/sigtop\n\`\`\`\n\nMissing: **${MISSING[*]}**" \
+            --icon caution --button1text "OK" --width 500 --height 250 --moveable 2>/dev/null
+    else
+        echo "Missing dependencies: ${MISSING[*]}"
+        echo "Install with: brew install ffmpeg whisper-cpp swiftdialog && brew install --HEAD tbvdm/tap/sigtop"
+    fi
+    exit 1
+fi
+
+# Download model on first run
+if [ ! -f "$MODEL" ]; then
+    mkdir -p "$MODEL_DIR"
+    "$DIALOG" --title "Signal Voice Transcriber" \
+        --message "Downloading Whisper model (1.5 GB)...\n\nThis only happens once." \
+        --progress 0 --progresstext "Downloading..." \
+        --icon "$ICON" --button1text "Cancel" --button1disabled \
+        --width 500 --height 200 --moveable \
+        --commandfile "$CMD_FILE" 2>/dev/null &
+    DIALOG_PID=$!
+
+    if curl -L --progress-bar -o "$MODEL.part" "$MODEL_URL" 2>/dev/null; then
+        mv "$MODEL.part" "$MODEL"
+        cmd "progress: complete" "progresstext: Download complete"
+    else
+        rm -f "$MODEL.part"
+        cmd "progress: complete" "message: Download failed. Please check your internet connection." "button1text: OK" "button1: enable"
+        wait $DIALOG_PID 2>/dev/null
+        exit 1
+    fi
+    cmd "quit:"
+    wait $DIALOG_PID 2>/dev/null || true
+fi
+
+# Create a temp working directory
+WORK_DIR=$(mktemp -d "$TMPDIR_BASE.XXXXXX")
+
+# Do the heavy lifting (export + find) silently, then show one dialog with result
+
+# Determine the date of the most recent attachment by checking encrypted file mtimes
+START_DATE=$(python3 -c "
+import os, datetime
+base = '$SIGNAL_DIR'
+latest = 0
+for sub in os.listdir(base):
+    sp = os.path.join(base, sub)
+    if not os.path.isdir(sp) or sub.startswith('.'): continue
+    try:
+        for f in os.listdir(sp):
+            fp = os.path.join(sp, f)
+            if os.path.isfile(fp):
+                mt = os.path.getmtime(fp)
+                if mt > latest: latest = mt
+    except PermissionError: continue
+if latest == 0:
+    print((datetime.date.today() - datetime.timedelta(days=1)).isoformat())
+else:
+    print(datetime.date.fromtimestamp(latest).isoformat())
+" 2>/dev/null)
+
+# Export attachments silently
+if ! sigtop att -m -s "${START_DATE}," "$WORK_DIR" 2>/dev/null; then
+    "$DIALOG" --title "Signal Voice Transcriber" \
+        --message "Failed to export Signal attachments.\n\nIs Signal Desktop installed and has it been run on this Mac?" \
+        --icon caution --button1text "OK" --width 500 --height 200 --moveable 2>/dev/null || true
+    exit 1
+fi
+
+# Find all voice messages, sorted newest first
+VOICE_FILES=$(find "$WORK_DIR" -type f \( -name '*.m4a' -o -name '*.aac' -o -name '*.ogg' -o -name '*.opus' \) -print0 2>/dev/null \
+    | xargs -0 stat -f '%m %N' 2>/dev/null \
+    | sort -rn)
+
+if [ -z "$VOICE_FILES" ]; then
+    "$DIALOG" --title "Signal Voice Transcriber" \
+        --message "No voice messages found (since $START_DATE)." \
+        --icon "$ICON" --button1text "OK" --width 500 --height 150 --moveable 2>/dev/null || true
+    exit 0
+fi
+
+# Build labels and paths arrays
+LABELS=()
+PATHS=()
+while IFS= read -r line; do
+    fpath=$(echo "$line" | cut -d' ' -f2-)
+    sender=$(basename "$(dirname "$fpath")")
+    fname=$(basename "$fpath")
+    time_part=$(echo "$fname" | sed -E 's/^(signal|attachment)-[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]{2})-([0-9]{2})-([0-9]{2}).*/\2:\3/')
+    LABELS+=("${time_part} - ${sender}")
+    PATHS+=("$fpath")
+done <<< "$VOICE_FILES"
+
+# Transcribe a file in a single dialog window (progress → result in-place).
+# Returns 0 for Done, 2 for "Transcribe Another".
+transcribe_and_show() {
+    local audio_file="$1"
+    local has_more="$2"
+    local sender=$(basename "$(dirname "$audio_file")")
+    local fname=$(basename "$audio_file")
+    local time_part=$(echo "$fname" | sed -E 's/^(signal|attachment)-[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]{2})-([0-9]{2})-([0-9]{2}).*/\2:\3/')
+
+    local btn2_args=()
+    if [ "$has_more" = "true" ]; then
+        btn2_args=(--button2text "Transcribe Another")
+    fi
+
+    # Open dialog with indeterminate progress bar; both update in-place via commandfile.
+    # progress: complete stops the animation and fills the bar once transcription finishes.
+    "$DIALOG" --title "Signal Voice Transcriber" \
+        --message "**${time_part} — ${sender}**\n\nTranscribing…" \
+        --progress --progresstext "Working…" \
+        --icon "$ICON" \
+        --button1text "Done" --button1disabled \
+        "${btn2_args[@]+"${btn2_args[@]}"}" \
+        --width 600 --height 400 --moveable \
+        --commandfile "$CMD_FILE" 2>/dev/null &
+    local dpid=$!
+
+    # Convert to wav
+    local wav_file="$WORK_DIR/voice_$$.wav"
+    if ! ffmpeg -y -i "$audio_file" -ar 16000 -ac 1 -c:a pcm_s16le "$wav_file" 2>/dev/null; then
+        cmd "message: **${time_part} — ${sender}**\n\nAudio conversion failed." "button1text: OK" "button1: enable"
+        wait $dpid 2>/dev/null
+        return $?
+    fi
+
+    # Transcribe — run whisper to a temp file so its exit code is isolated from the
+    # grep/sed pipeline.  grep -v exits 1 when it produces no output (e.g. [BLANK_AUDIO]),
+    # which would kill the script via set -euo pipefail if left in a single pipeline.
+    local tmp_raw="$WORK_DIR/whisper_$$.txt"
+    local result=""
+    "$WHISPER" -m "$MODEL" -f "$wav_file" --language auto --no-timestamps \
+        >"$tmp_raw" 2>/dev/null || true
+    if [ -s "$tmp_raw" ]; then
+        # || true inside $() prevents set -e from triggering when grep finds nothing
+        result=$(grep -v '^\[' "$tmp_raw" | sed '/^$/d' | sed 's/^[[:space:]]*//' || true)
+    fi
+    rm -f "$wav_file" "$tmp_raw"
+
+    if [ -z "$result" ]; then
+        cmd "message: **${time_part} — ${sender}**\n\nTranscription produced no output." "button1text: OK" "button1: enable"
+        wait $dpid 2>/dev/null
+        return $?
+    fi
+
+    # Copy to clipboard
+    echo "$result" | pbcopy
+
+    # Escape backslashes, double quotes, and actual newlines for swiftDialog commandfile.
+    # Real newlines break the commandfile line-per-command format; replace with literal \n.
+    local escaped_result
+    escaped_result=$(printf '%s' "$result" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//' || true)
+
+    # Update dialog in-place: fill progress bar (stops animation), show result, enable button
+    cmd "progress: complete" "message: **${time_part} — ${sender}**\n\n${escaped_result}\n\n---\n*Copied to clipboard*" "button1: enable"
+
+    wait $dpid 2>/dev/null
+    return $?
+}
+
+# Main loop: transcribe newest first, offer "Transcribe Another" if more exist
+SELECTED_IDX=0
+
+while true; do
+    has_more="false"
+    [ ${#PATHS[@]} -gt 1 ] && has_more="true"
+
+    exit_code=0
+    transcribe_and_show "${PATHS[$SELECTED_IDX]}" "$has_more" || exit_code=$?
+
+    # Exit code 0 = "Done", 2 = "Transcribe Another"
+    [ "$exit_code" -ne 2 ] && break
+    [ ${#LABELS[@]} -le 1 ] && break
+
+    # Build dropdown values (excluding already-transcribed)
+    select_vals=""
+    for i in "${!LABELS[@]}"; do
+        [ "$i" -eq "$SELECTED_IDX" ] && continue
+        [ -n "$select_vals" ] && select_vals+=","
+        select_vals+="${LABELS[$i]}"
+    done
+
+    # Show picker
+    pick_result=$("$DIALOG" --title "Signal Voice Transcriber" \
+        --message "Pick a voice message:" \
+        --selecttitle "Voice Message" \
+        --selectvalues "$select_vals" \
+        --icon "$ICON" --button1text "Transcribe" \
+        --button2text "Cancel" --button2 \
+        --json --width 500 --height 280 --moveable 2>/dev/null) || break
+
+    chosen=$(echo "$pick_result" | python3 -c "import sys,json; print(json.load(sys.stdin)['Voice Message']['selectedValue'])" 2>/dev/null) || break
+
+    # Find the index of the chosen label
+    for i in "${!LABELS[@]}"; do
+        if [ "${LABELS[$i]}" = "$chosen" ]; then
+            SELECTED_IDX=$i
+            break
+        fi
+    done
+done
+
+exit 0

@@ -34,6 +34,8 @@ Double-click the app, or from the terminal:
 ~/signal_transcriber/signal_voice_transcribe
 ```
 
+The app is unsigned and unnotarized, so macOS Gatekeeper will block it on first open. Users need to right-click → Open (or go to System Settings → Privacy & Security → "Open Anyway"). 
+
 On first run, the Whisper model (~1.5 GB) is downloaded automatically to `~/signal_transcriber/`. Signal Desktop must have been used on this machine.
 
 ## Limitations
